@@ -475,8 +475,16 @@
   // growing estimate during an ad, not a fixed endpoint) and re-check often
   // so we keep hopping forward in small, safely-buffered steps instead of
   // committing to one big leap and waiting.
-  const BUFFER_SAFETY_MARGIN_S = 2;
-  const MIN_SKIP_GAP_S = 1;
+  //
+  // Now that we know the proactive timeline clicks never actually do
+  // anything (click-verify proved 3 escalating clicks left the slider
+  // completely unmoved), this margin is the ONLY real lever left for
+  // landing closer to an asset's true end instead of visibly playing
+  // through more of it at 16x. Tightened from 2s towards the actual edge —
+  // watch the next few logs for a stall (a seek with no further progress
+  // for several seconds) before tightening further.
+  const BUFFER_SAFETY_MARGIN_S = 0.75;
+  const MIN_SKIP_GAP_S = 0.5;
 
   // Parses total duration straight from a VOD manifest's #EXTINF list — only
   // trusted when #EXT-X-ENDLIST is present (confirms this is the complete,
