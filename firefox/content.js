@@ -96,6 +96,18 @@
     return candidates.find(isMainPlayerVideo) || candidates[0];
   }
 
+  // Looser than getSeekableVideo() — only requires a real src, not buffered
+  // data. Confirmed: "no seekable video yet" (no buffered range) was the
+  // dominant wait, often 6+ seconds, even when we already knew the exact
+  // ad duration from its manifest well before that. Used only when we
+  // trust a fresh manifest-derived duration, testing whether the segments
+  // are actually already fetchable even before `buffered` reflects it.
+  function getRealVideo() {
+    const candidates = findAllVideosDeep().filter((v) => v.currentSrc);
+    if (candidates.length === 0) return null;
+    return candidates.find(isMainPlayerVideo) || candidates[0];
+  }
+
   // Reports which elements host a shadow root and whether it's open
   // (searchable) or closed (deliberately opaque, even to the page's own
   // other scripts) — tells us immediately whether the deep-scan approach
@@ -176,6 +188,59 @@
 
   let loggedShadowHosts = false;
 
+  // Confirmed by hand: seeking PAST an ad's position on the timeline
+  // *before* reaching it (while still in normal content) skips it cleanly
+  // — no stall, because the player never enters that ad asset at all. That
+  // needs the ad's position in advance. The <ad-markers> custom element
+  // (child of .progress-bar__ad-marker-container) is where the yellow
+  // regions should live, but it was empty in a one-time sample — so this
+  // tracks it continuously (not just once) to catch it if/when it
+  // actually populates, and keeps logging the real click target's markup
+  // too since that's a separate thing (main-app-controls-overlay, found
+  // via the drag-probe, not this slider).
+  let lastAdMarkersSnapshot = null;
+  let loggedSeekbarMarkup = false;
+
+  function logSeekbarMarkupOnce() {
+    if (loggedSeekbarMarkup) return;
+    const marker = deepQuerySelectorAll(".progress-bar__ad-marker-container")[0];
+    if (!marker) return;
+    loggedSeekbarMarkup = true;
+    let node = marker;
+    for (let i = 0; i < 4 && node.parentElement; i++) node = node.parentElement;
+    log(`[seekbar] ancestor markup (4 levels up from ad-marker-container): ${node.outerHTML.slice(0, 3000)}`);
+    log(`[seekbar] marker rect: ${JSON.stringify(marker.getBoundingClientRect())} ancestor rect: ${JSON.stringify(node.getBoundingClientRect())}`);
+  }
+
+  // Confirmed: across a whole multi-ad session, the proactive-skip cache's
+  // "now" stayed at 0 the entire time, including minutes-long stretches of
+  // real playback between ads — never once got a valid non-zero reading.
+  // Previous logging only showed this value inside the ad-skip context,
+  // never during normal playback, so it's unclear whether the slider isn't
+  // being found at all or is being found with a genuinely stuck value.
+  // This logs the raw attributes on every change, regardless of ad state.
+  let lastRawSliderSnapshot = null;
+
+  function logRawTimelineSliderOnChange() {
+    const slider = deepQuerySelectorAll('[role="slider"][aria-label="Timeline"]')[0];
+    const snapshot = slider
+      ? `found, aria-valuenow="${slider.getAttribute("aria-valuenow")}" aria-valuemax="${slider.getAttribute("aria-valuemax")}" aria-valuetext="${slider.getAttribute("aria-valuetext")}"`
+      : "not found";
+    if (snapshot === lastRawSliderSnapshot) return;
+    lastRawSliderSnapshot = snapshot;
+    log(`[timeline-raw] ${snapshot}`);
+  }
+
+  function checkAdMarkersPopulated() {
+    const adMarkers = deepQuerySelectorAll("ad-markers")[0];
+    if (!adMarkers) return;
+    const snapshot = adMarkers.innerHTML;
+    if (snapshot === lastAdMarkersSnapshot) return;
+    lastAdMarkersSnapshot = snapshot;
+    const shadowNote = adMarkers.shadowRoot ? `shadowRoot innerHTML: ${adMarkers.shadowRoot.innerHTML.slice(0, 2000)}` : "no open shadowRoot";
+    log(`[ad-markers] content changed. light-DOM innerHTML: ${snapshot.slice(0, 1000) || "(empty)"} | ${shadowNote}`);
+  }
+
   function runDiagnosticInner() {
     // checkAdSkip() also runs on its own faster interval (below) — it needs
     // to poll more often than the 1000ms diagnostic tick to chase the
@@ -184,6 +249,10 @@
       loggedShadowHosts = true;
       log(`shadow-root hosts found (open, searchable): [${scanShadowHosts().join(", ")}]`);
     }
+
+    logSeekbarMarkupOnce();
+    checkAdMarkersPopulated();
+    logRawTimelineSliderOnChange();
 
     const video = findVideoDeep();
 
@@ -260,6 +329,26 @@
     if (/\.m3u8(\?|$)/i.test(url) && !isNonVideoTrack) {
       log(`[manifest] captured (video/master track), auto-saving: ${url}`);
       autoSave("manifest", body, url);
+
+      // An HLS VOD manifest lists every segment up front (confirmed:
+      // #EXT-X-ENDLIST on every ad manifest captured) — the real total
+      // duration is knowable the instant we have this text, not something
+      // that needs to "grow" the way video.duration does (that growth is
+      // the player's own internal state catching up, not a reflection of
+      // what's actually fetchable). For a short ad asset, the segments
+      // are plausibly already fetched in a burst by the time we parse
+      // this, so seek directly off the manifest instead of waiting on
+      // buffered-edge data that lags behind what's really available.
+      const parsedDuration = parseM3u8TotalDuration(body);
+      if (parsedDuration !== null) {
+        log(`[manifest] parsed total duration from #EXTINF: ${parsedDuration.toFixed(2)}s`);
+        // Reject anything implausibly long (the show's own manifest, also
+        // parsed here) — no single ad asset runs this long, and caching
+        // it would send a later seek to a wildly wrong position.
+        if (parsedDuration <= AD_MANIFEST_MAX_DURATION_S) {
+          lastAdManifestDuration = { duration: parsedDuration, at: Date.now() };
+        }
+      }
     }
     if (/\/playback\/ctr-regular/i.test(url)) {
       log(`[playback-response] captured in full, auto-saving: ${url}`);
@@ -284,15 +373,62 @@
   // own player might expose and click it if present — that log is what
   // tells us whether this fallback is even necessary going forward.
   const AD_PLAYING_SELECTOR = ".progress-bar__ad-playing";
+  const AD_MARKER_SELECTOR = ".progress-bar__ad-marker-container";
   const AD_OVERLAY_SELECTOR = ".ad-badge-overlay--container";
+  const AD_TIME_DISPLAY_SELECTOR = ".ad-badge-overlay__content--time-display";
   const SKIP_TEXT_RE = /skip/i;
 
   let adActive = false;
+  let adMarkerActive = false;
   let mutedByUs = false;
   let loggedOverlayHtmlThisAd = false;
 
+  // Confirmed with continuous tracking (not one-shot samples): the
+  // countdown decrements in lockstep with actual elapsed VIDEO playback
+  // time, not wall-clock time, and does NOT reset when a new pod-member
+  // asset starts — it's the WHOLE POD's remaining time, ticking down by
+  // however much video has actually played (including across our own
+  // 16x rate boost). That makes it the wrong tool for a per-asset
+  // video.currentTime seek (confirmed earlier, reverted), but the right
+  // one for the main-timeline proactive click, which already operates in
+  // that same whole-pod frame of reference — read once per ad and use it
+  // as the exact distance to click ahead, instead of the blind
+  // 20/60/150/240s escalation ladder.
+  let lastLoggedAdCountdownText = null;
+  let adCountdownClickDone = false;
+
+  function trackAdCountdownOnChange() {
+    const el = deepQuerySelectorAll(AD_TIME_DISPLAY_SELECTOR)[0];
+    const text = el ? (el.textContent || "").trim() : null;
+    if (text === lastLoggedAdCountdownText) return;
+    lastLoggedAdCountdownText = text;
+    const v = getRealVideo();
+    const videoState = v ? `currentTime=${v.currentTime.toFixed(2)} duration=${v.duration}` : "(no real video)";
+    log(`[ad-countdown] text="${text}" | ${videoState}`);
+
+    if (adCountdownClickDone || !adStartSnapshot || !text) return;
+    const m = text.match(/(\d+):(\d{2})/);
+    if (!m) return;
+    const remaining = parseInt(m[1], 10) * 60 + parseInt(m[2], 10);
+    adCountdownClickDone = true;
+    const { now, max } = adStartSnapshot;
+    const target = Math.min(max, now + remaining + BUFFER_SAFETY_MARGIN_S);
+    const fraction = target / max;
+    const ok = clickTimelineAtFraction(fraction);
+    log(
+      `[ad-countdown] precise click using live pod-remaining time: ${now.toFixed(1)}s -> ${target.toFixed(1)}s (of ${max}s, remaining=${remaining}s), clicked=${ok}`
+    );
+  }
+
+  // Confirmed a real failure: a video reset to a fresh blob src and played
+  // like an ad (currentTime from 0, eventually stalling) while
+  // .progress-bar__ad-playing never appeared at all — meaning adActive
+  // never became true, so NONE of the reactive mechanisms (rate boost,
+  // manifest/buffered seeking, countdown tracking) ever ran, since they're
+  // all gated behind it. Checking the overlay too means either signal
+  // failing alone no longer leaves us fully blind.
   function isAdPlayingNow() {
-    return deepQuerySelectorAll(AD_PLAYING_SELECTOR).length > 0;
+    return deepQuerySelectorAll(AD_PLAYING_SELECTOR).length > 0 || deepQuerySelectorAll(AD_OVERLAY_SELECTOR).length > 0;
   }
 
   function setTabMuted(muted) {
@@ -321,6 +457,15 @@
     return true;
   }
 
+  // Tried nudging the real scrubber via dispatched keydown (ArrowRight) on
+  // its role="slider" element, hoping to go through Disney's own seek path
+  // instead of our direct video.currentTime hack. Confirmed a dead end:
+  // aria-valuenow never changed across dozens of attempts in testing
+  // (09:19-09:21), meaning the handler likely checks event.isTrusted and
+  // ignores synthetic events — and since the events still bubble to
+  // document, they may have been triggering an unrelated global keyboard
+  // shortcut and fighting with the real seek below. Removed.
+
   // A single jump straight to the reported duration/buffered edge jumps into
   // territory that isn't actually downloaded yet — confirmed: one such seek
   // stalled the player into a ~96s rebuffer, which ate just as much real
@@ -331,23 +476,104 @@
   // committing to one big leap and waiting.
   const BUFFER_SAFETY_MARGIN_S = 2;
   const MIN_SKIP_GAP_S = 1;
-  let lastSeekAttemptAt = 0;
-  const SEEK_RETRY_MS = 250;
+
+  // Parses total duration straight from a VOD manifest's #EXTINF list — only
+  // trusted when #EXT-X-ENDLIST is present (confirms this is the complete,
+  // final segment list, not a live/partial one still being appended to).
+  function parseM3u8TotalDuration(body) {
+    if (!body || !/#EXT-X-ENDLIST/.test(body)) return null;
+    const matches = [...body.matchAll(/#EXTINF:([\d.]+)/g)];
+    if (matches.length === 0) return null;
+    return matches.reduce((sum, m) => sum + parseFloat(m[1]), 0);
+  }
+
+  // The main show's own manifest (8724.72s for this episode) gets parsed
+  // repeatedly too, interleaved with real ad manifests (7-60s range) — if
+  // that huge value ever landed in the cache right before an ad started,
+  // we'd seek to ~8722s into a 50s ad video. No single ad asset runs this
+  // long, so reject anything implausibly large before it's ever cached.
+  const AD_MANIFEST_MAX_DURATION_S = 120;
+  let lastAdManifestDuration = null; // { duration, at }
+  // Confirmed regression at 8000ms: a stale manifest (30.00s) from an
+  // earlier pod member stayed "fresh" long enough to get paired with a
+  // different 84.06s asset, undershooting the seek to ~1/3 of the way
+  // through instead of near the end — worse than not seeking at all.
+  // Pulled back towards the original 3000ms; the per-pod persistence
+  // idea needs the mismatch guard to actually catch cases like that one
+  // before widening this further.
+  const MANIFEST_DURATION_FRESH_MS = 5000;
+  // That same case (84.06 vs 30.00, ratio ~2.8) slipped through the old
+  // 3x threshold uncaught. Tightened so a mismatch this size is rejected.
+  // If the video already reports a real duration that wildly disagrees
+  // with the cached manifest value, they're probably not the same asset
+  // (a later pod member, or a stray show-manifest parse) — don't trust
+  // the mismatch, fall back to buffered instead of seeking somewhere
+  // clearly wrong for THIS video.
+  const MANIFEST_MISMATCH_RATIO = 1.4;
 
   function trySeekPastAd() {
     const now = Date.now();
-    if (now - lastSeekAttemptAt < SEEK_RETRY_MS) return false;
-    lastSeekAttemptAt = now;
 
-    const v = getSeekableVideo();
-    if (!v) return false;
+    let v;
+    let target;
+    let source;
 
-    const bufferedEnd = getBufferedEnd(v);
-    if (bufferedEnd === null) return false;
-    const target = Math.max(0, bufferedEnd - BUFFER_SAFETY_MARGIN_S);
+    // Reverted: the countdown badge ("0:13", "0:44") is NOT per-asset
+    // remaining time — confirmed by logs, every "via countdown" seek
+    // this session landed exactly at v.duration (the browser silently
+    // clamping our wildly-overshot target), meaning it's the WHOLE POD's
+    // remaining time, not this asset's. Using it here also skipped the
+    // buffered-edge safety check entirely, and being checked first, it
+    // was shadowing the more precise manifest-based seeks below — net
+    // regression, not an improvement. If this value gets used at all, it
+    // belongs on the main-timeline proactive click (whole-pod frame of
+    // reference), not a per-asset video.currentTime seek.
+    const manifestFresh = lastAdManifestDuration && now - lastAdManifestDuration.at < MANIFEST_DURATION_FRESH_MS;
 
-    if (target <= v.currentTime + MIN_SKIP_GAP_S) return true; // nothing new buffered yet
-    log(`[ad-skip] seeking ${v.currentTime.toFixed(2)} -> ${target.toFixed(2)} (duration=${v.duration})`);
+    if (manifestFresh) {
+      // Don't wait on buffered data at all — we already know the real
+      // duration from the manifest, so any real video node with a src is
+      // enough to try. If the segments genuinely aren't fetchable yet
+      // this will stall same as before; if they are (short ad assets
+      // plausibly fetch in a burst), this closes the gap entirely.
+      v = getRealVideo();
+      // A wider freshness window means the cached manifest might belong
+      // to an earlier pod member, not this one — if the video already
+      // has its own real duration and it badly disagrees, trust the
+      // video over the stale manifest rather than seek somewhere wrong.
+      // One-directional on purpose: while buffering, a matching asset's
+      // OWN duration grows from a partial reading up toward its true
+      // (manifest-confirmed) value — manifest > video.duration during
+      // that climb is normal and expected, not a mismatch. Only the
+      // other direction (video.duration far EXCEEDS the manifest value)
+      // is a real red flag, since growth never overshoots past the true
+      // final length — that only happens pairing with a different,
+      // longer asset entirely (the 84.06-vs-30.00 case).
+      const d = v && v.duration;
+      const videoDurationKnown = v && !Number.isNaN(d) && isFinite(d) && d > 0;
+      const mismatched = videoDurationKnown && d > lastAdManifestDuration.duration * MANIFEST_MISMATCH_RATIO;
+      if (!v || mismatched) {
+        v = getSeekableVideo();
+        if (!v) return false;
+        const bufferedEnd = getBufferedEnd(v);
+        if (bufferedEnd === null) return false;
+        target = Math.max(0, bufferedEnd - BUFFER_SAFETY_MARGIN_S);
+        source = "buffered (manifest mismatch)";
+      } else {
+        target = Math.max(0, lastAdManifestDuration.duration - BUFFER_SAFETY_MARGIN_S);
+        source = "manifest";
+      }
+    } else {
+      v = getSeekableVideo();
+      if (!v) return false;
+      const bufferedEnd = getBufferedEnd(v);
+      if (bufferedEnd === null) return false;
+      target = Math.max(0, bufferedEnd - BUFFER_SAFETY_MARGIN_S);
+      source = "buffered";
+    }
+
+    if (target <= v.currentTime + MIN_SKIP_GAP_S) return true; // nothing new to seek to yet
+    log(`[ad-skip] seeking via ${source} ${v.currentTime.toFixed(2)} -> ${target.toFixed(2)} (duration=${v.duration})`);
     v.currentTime = target;
     return true;
   }
@@ -374,24 +600,217 @@
     });
   }
 
+  // Confirmed by hand: seeking PAST an ad's position before ever reaching
+  // it (while still in normal content, via a real click on the scrubber)
+  // skips it cleanly — the player never enters that ad asset, so there's
+  // nothing to stall. The problem: the Timeline slider's aria-valuenow/
+  // valuemax go NaN once an ad is actually active, so we can't read a
+  // position to click from at that point. Fix: cache the last VALID
+  // position continuously while in normal content, and the instant an ad
+  // starts, immediately click the real overlay (main-app-controls-overlay,
+  // found via the drag-probe — not the slider itself, which doesn't
+  // receive real clicks) at that cached position plus a step forward.
+  function getTimelineSliderInfo() {
+    const slider = deepQuerySelectorAll('[role="slider"][aria-label="Timeline"]')[0];
+    if (!slider) return null;
+    const now = parseFloat(slider.getAttribute("aria-valuenow"));
+    const max = parseFloat(slider.getAttribute("aria-valuemax"));
+    return {
+      now: isFinite(now) ? now : null,
+      max: isFinite(max) && max > 0 ? max : null,
+    };
+  }
+
+  function getProgressBarRect() {
+    // Confirmed: on one reload the ad had already started 5s before this
+    // became available, because it only looked via the ad-marker-container
+    // (walking up 4 levels) — tying our readiness check to an ad-specific
+    // element meant waiting on something that may not exist until an ad is
+    // already imminent. .progress-bar__container is the same element (its
+    // direct parent), present as soon as the player UI renders at all, with
+    // no dependency on an ad being anywhere nearby yet.
+    const direct = deepQuerySelectorAll(".progress-bar__container")[0];
+    if (direct) return direct.getBoundingClientRect();
+    const marker = deepQuerySelectorAll(".progress-bar__ad-marker-container")[0];
+    if (!marker) return null;
+    let node = marker;
+    for (let i = 0; i < 4 && node.parentElement; i++) node = node.parentElement;
+    return node.getBoundingClientRect();
+  }
+
+  function clickTimelineAtFraction(fraction) {
+    const overlay = document.querySelector("main-app-controls-overlay");
+    const rect = getProgressBarRect();
+    if (!overlay || !rect || rect.width === 0) return false;
+    const clientX = rect.left + rect.width * Math.min(1, Math.max(0, fraction));
+    const clientY = rect.top + rect.height / 2;
+    const opts = { bubbles: true, cancelable: true, clientX, clientY, view: window, button: 0 };
+    overlay.dispatchEvent(new PointerEvent("pointerdown", opts));
+    overlay.dispatchEvent(new MouseEvent("mousedown", opts));
+    overlay.dispatchEvent(new PointerEvent("pointerup", opts));
+    overlay.dispatchEvent(new MouseEvent("mouseup", opts));
+    overlay.dispatchEvent(new MouseEvent("click", opts));
+    return true;
+  }
+
+  // Confirmed working: not starting from a literal 0.0 helps the player
+  // skip the pre-roll ad. A fixed 2px offset is a rough stand-in for a
+  // small time offset — on an ~870px bar spanning an 8725s movie that's
+  // actually ~20s in, not the ~0.5s intended. Use the real fraction for
+  // 0.5s when "max" is already known by the time this fires (often is),
+  // falling back to the fixed-pixel nudge only when it genuinely isn't.
+  const START_NUDGE_TARGET_S = 0.5;
+  let triedStartNudge = false;
+
+  function tryNudgeStartPastZero() {
+    if (triedStartNudge) return;
+    const overlay = document.querySelector("main-app-controls-overlay");
+    const rect = getProgressBarRect();
+    if (!overlay || !rect || rect.width === 0) return;
+    triedStartNudge = true;
+
+    let clientX;
+    if (lastKnownMax !== null && lastKnownMax > 0) {
+      clientX = rect.left + rect.width * (START_NUDGE_TARGET_S / lastKnownMax);
+      log(`[start-nudge] clicking at ${START_NUDGE_TARGET_S}s of ${lastKnownMax}s to avoid a literal 0.0 start`);
+    } else {
+      clientX = rect.left + 2;
+      log("[start-nudge] max unknown yet — falling back to a 2px nudge from the scrubber's left edge");
+    }
+    const clientY = rect.top + rect.height / 2;
+    const opts = { bubbles: true, cancelable: true, clientX, clientY, view: window, button: 0 };
+    overlay.dispatchEvent(new PointerEvent("pointerdown", opts));
+    overlay.dispatchEvent(new MouseEvent("mousedown", opts));
+    overlay.dispatchEvent(new PointerEvent("pointerup", opts));
+    overlay.dispatchEvent(new MouseEvent("mouseup", opts));
+    overlay.dispatchEvent(new MouseEvent("click", opts));
+  }
+
+  // A fixed step isn't enough — confirmed: a +20s click sometimes only
+  // relocates us to a later point still inside the same ad pod (one
+  // break near the 785s mark got clicked to 805s twice, 12s apart, and
+  // stayed visible for ~24s total) rather than past its end, since pod
+  // lengths vary and we don't know any given one's length in advance.
+  // Snapshot the position once at ad-start, then retry with a bigger jump
+  // from that SAME original point (not compounding drift onto wherever we
+  // landed) if the ad is still showing a bit later.
+  // Confirmed: each escalation is a fresh "cold" seek to an unbuffered
+  // position, and the player needs real load time after EVERY one of
+  // those — a single-click case resolved in ~1.2s, but a 4-attempt
+  // escalation (reaching 240s) still took ~6s after the last click before
+  // the ad actually cleared. Repeated escalation pays that load-latency
+  // cost over and over instead of avoiding it. Starting bigger on the
+  // first attempt trades a bit more overshoot on short ads for a much
+  // better chance of resolving in one shot instead of three or four.
+  const PROACTIVE_SKIP_STEPS_S = [60, 150, 240];
+  let lastKnownNow = null;
+  let lastKnownMax = null;
+  let adStartSnapshot = null; // { now, max } at the moment this ad started
+  let proactiveAttempt = 0;
+  let lastProactiveAttemptAt = 0;
+  const PROACTIVE_RETRY_MS = 700;
+
+  function tryProactiveSkipPastAd() {
+    if (!adStartSnapshot) {
+      log("[proactive-skip] ad started but total duration still unknown — can't click ahead of it");
+      return false;
+    }
+    const { now, max } = adStartSnapshot;
+    const step = PROACTIVE_SKIP_STEPS_S[Math.min(proactiveAttempt, PROACTIVE_SKIP_STEPS_S.length - 1)];
+    const target = Math.min(max, now + step);
+    const fraction = target / max;
+    const ok = clickTimelineAtFraction(fraction);
+    log(
+      `[proactive-skip] attempt ${proactiveAttempt + 1}, clicking timeline ahead of the ad: ${now.toFixed(1)}s -> ${target.toFixed(1)}s (of ${max}s), clicked=${ok}`
+    );
+    proactiveAttempt += 1;
+    return ok;
+  }
+
   function checkAdSkip() {
+    tryNudgeStartPastZero();
+
     const nowActive = isAdPlayingNow();
+
+    // Keep the cache fresh every tick, including while not in an ad — this
+    // is the only time the slider reports real, non-NaN values. "now" and
+    // "max" update independently so a brief loss of one doesn't blow away
+    // a still-valid reading of the other.
+    //
+    // Previously rejected a big backward jump in "now" as a suspected
+    // glitch unless corroborated by a matching "max" change. That was
+    // wrong: a real user dragging the scrubber back towards the start (a
+    // perfectly normal, trusted action — confirmed via drag-probe) is
+    // ALSO a big backward jump, and the guard was blocking it, leaving a
+    // stale cached position that then sent proactive clicks to the wrong
+    // spot. Trust every valid reading at face value — no glitch filtering.
+    const info = getTimelineSliderInfo();
+    if (info) {
+      if (info.now !== null) lastKnownNow = info.now;
+      if (info.max !== null) lastKnownMax = info.max;
+    }
+
+    // The marker (.progress-bar__ad-marker-container) consistently appears
+    // before .progress-bar__ad-playing does — measured across many ad
+    // breaks, the lead time ranges from ~1s to 30+s. Reacting only to
+    // ad-playing means the ad has already started rendering by the time we
+    // click. Reacting to the marker instead clicks away before the ad ever
+    // shows a frame. Tracked separately from adActive, which still gates
+    // the mute/rate/seek fallback logic that only makes sense once an ad
+    // is genuinely playing.
+    const markerNowActive = deepQuerySelectorAll(AD_MARKER_SELECTOR).length > 0;
+    if (markerNowActive && !adMarkerActive) {
+      adMarkerActive = true;
+      adStartSnapshot = lastKnownMax !== null ? { now: lastKnownNow !== null ? lastKnownNow : 0, max: lastKnownMax } : null;
+      proactiveAttempt = 0;
+      adCountdownClickDone = false;
+      lastProactiveAttemptAt = Date.now();
+      log("[ad-skip] ad marker appeared — clicking ahead before it plays");
+      tryProactiveSkipPastAd();
+    } else if (!markerNowActive) {
+      adMarkerActive = false;
+    }
 
     if (nowActive && !adActive) {
       adActive = true;
       loggedOverlayHtmlThisAd = false;
       log("[ad-skip] ad started");
+      // Only snapshot fresh here if the marker trigger above didn't already
+      // do it for this same break — avoids resetting proactiveAttempt back
+      // to 0 and losing an escalation already in progress.
+      if (!adStartSnapshot) {
+        adStartSnapshot = lastKnownMax !== null ? { now: lastKnownNow !== null ? lastKnownNow : 0, max: lastKnownMax } : null;
+        proactiveAttempt = 0;
+        adCountdownClickDone = false;
+        lastProactiveAttemptAt = Date.now();
+        tryProactiveSkipPastAd();
+      }
     } else if (!nowActive && adActive) {
       adActive = false;
+      adStartSnapshot = null;
+      lastLoggedAdCountdownText = null;
       setRateOnRealVideos(1);
       if (mutedByUs) {
         log("[ad-skip] ad ended — unmuting tab");
         setTabMuted(false);
         mutedByUs = false;
       }
+    } else if ((markerNowActive || nowActive) && adStartSnapshot && proactiveAttempt < PROACTIVE_SKIP_STEPS_S.length) {
+      // Still in the same ad break (or its marker is still up, waiting to
+      // start) — the last click didn't clear it. Retry with a bigger jump
+      // from the ORIGINAL snapshotted position, not from wherever we ended
+      // up. Checking markerNowActive too (not just nowActive/adActive)
+      // means we keep escalating during the marker's lead time instead of
+      // sitting idle until the ad actually starts.
+      if (Date.now() - lastProactiveAttemptAt >= PROACTIVE_RETRY_MS) {
+        lastProactiveAttemptAt = Date.now();
+        tryProactiveSkipPastAd();
+      }
     }
 
     if (!adActive) return;
+
+    trackAdCountdownOnChange();
 
     // Every tick, not just on the start transition — a new pod member's
     // <video> node needs this applied the moment it appears, which can be
@@ -445,6 +864,22 @@
     handleHookMessage(event.data);
   });
 
+  // The mutation-callback hook wasn't reliable — two reloads still showed
+  // 16s/30s delays despite it. Likely cause: this observer only watches
+  // document.body's own subtree, and MutationObservers never cross shadow
+  // DOM boundaries, even with subtree:true. The progress bar almost
+  // certainly gets created inside one of the custom elements' shadow
+  // roots (disney-web-player-ui, main-app-controls-overlay, ...), so this
+  // observer likely never actually sees it appear — the nudge was only
+  // firing incidentally, whenever some unrelated light-DOM mutation
+  // happened to follow. A dedicated fast poll sidesteps that entirely
+  // instead of trying to observe every shadow root.
+  const START_NUDGE_POLL_MS = 100;
+  const startNudgeInterval = setInterval(() => {
+    tryNudgeStartPastZero();
+    if (triedStartNudge) clearInterval(startNudgeInterval);
+  }, START_NUDGE_POLL_MS);
+
   const observer = new MutationObserver(runDiagnostic);
   observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["class"] });
   setInterval(runDiagnostic, DIAGNOSTIC_INTERVAL_MS);
@@ -457,6 +892,60 @@
       log(`checkAdSkip threw: ${e && e.message}`);
     }
   }, AD_SKIP_CHECK_MS);
+
+  // Passive observation only — never calls preventDefault/stopPropagation,
+  // so it can't change how the real drag behaves. Our synthetic keyboard
+  // nudge on the role="slider" element did nothing (aria-valuenow never
+  // moved, 0/42 attempts), and that element's container carries
+  // progress-bar__no-pointer-events — so a real manual drag is likely
+  // landing on a different element entirely. This logs exactly what
+  // element actually receives pointerdown/pointerup when you do it by
+  // hand, plus the Timeline slider's aria-valuenow and the main video's
+  // currentTime right before and after, so we can see what actually
+  // responds instead of guessing.
+  function describeTarget(el) {
+    const chain = [];
+    let node = el;
+    for (let i = 0; i < 6 && node; i++) {
+      chain.push(`${node.tagName ? node.tagName.toLowerCase() : "?"}.${node.className ? String(node.className).slice(0, 60) : ""}`);
+      node = node.parentElement;
+    }
+    return chain.join(" < ");
+  }
+
+  function snapshotForDragProbe() {
+    const slider = deepQuerySelectorAll('[role="slider"][aria-label="Timeline"]')[0];
+    const video = findVideoDeep();
+    return {
+      sliderValueNow: slider ? slider.getAttribute("aria-valuenow") : "(no slider)",
+      videoCurrentTime: video ? video.currentTime.toFixed(2) : "(no video)",
+    };
+  }
+
+  let dragProbeStart = null;
+
+  document.addEventListener(
+    "pointerdown",
+    (e) => {
+      dragProbeStart = snapshotForDragProbe();
+      log(
+        `[drag-probe] pointerdown isTrusted=${e.isTrusted} at (${e.clientX},${e.clientY}) target=${describeTarget(e.target)} before=${JSON.stringify(dragProbeStart)}`
+      );
+    },
+    true
+  );
+
+  document.addEventListener(
+    "pointerup",
+    (e) => {
+      const after = snapshotForDragProbe();
+      log(
+        `[drag-probe] pointerup isTrusted=${e.isTrusted} at (${e.clientX},${e.clientY}) target=${describeTarget(e.target)} before=${JSON.stringify(dragProbeStart)} after=${JSON.stringify(after)}`
+      );
+      dragProbeStart = null;
+    },
+    true
+  );
 
   log("content script loaded on " + location.href);
 })();

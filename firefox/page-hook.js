@@ -18,7 +18,10 @@
   // where ad-break markers/durations should live (confirmed: the playback
   // handshake returns an "insertion" manifest variant distinct from
   // "complete") — matched separately, scoped to just that one file type.
-  const MANIFEST_URL_RE = /dssott\.com.*\.m3u8/i;
+  // Confirmed via the separate webRequest-based network log: manifest
+  // requests split roughly 28/48 between dssott.com and dssedge.com (a
+  // shield/CDN domain) — dssedge.com wasn't matched at all before.
+  const MANIFEST_URL_RE = /(dssott|dssedge)\.com.*\.m3u8/i;
   const MAX_BODY_CHARS = 8000;
 
   function resolveUrl(url) {
@@ -112,6 +115,11 @@
       const method = this.__disneyHookMethod;
       const url = this.__disneyHookUrl;
       this.addEventListener("loadend", () => {
+        // responseText throws unless responseType is '' or 'text' — binary
+        // responses (protobuf/arraybuffer, seen on some info-block calls)
+        // crashed this listener on every single one of them.
+        const isTextAccessible = this.responseType === "" || this.responseType === "text";
+        const body = isTextAccessible ? this.responseText || "" : `(non-text response: responseType=${this.responseType})`;
         post({
           via: "xhr",
           method,
@@ -119,12 +127,126 @@
           requestBody,
           status: this.status,
           finalUrl: this.responseURL || null,
-          body: this.responseText || "",
+          body,
         });
       });
     }
     return origSend.call(this, body);
   };
+
+  // Confirmed via webRequest's network log: 76 real .m3u8 manifest
+  // requests happened this session, but zero were ever seen by the
+  // fetch/XHR patches above — meaning they're not going through the main
+  // thread's fetch/XHR at all. Video players commonly do HLS networking
+  // inside a Worker for performance, and a Worker has its own completely
+  // separate fetch/XMLHttpRequest, invisible to a main-thread patch no
+  // matter how broad. Wrapping every Worker the page creates: fetch the
+  // worker's own script synchronously, prepend an equivalent watch/post
+  // patch to it, and run that as a blob: URL instead. The worker reports
+  // back over a BroadcastChannel (not postMessage) specifically so this
+  // never touches the worker's real message protocol with the page —
+  // breaking that would risk breaking playback itself.
+  const WORKER_HOOK_CHANNEL = "disney-ad-skip-worker-hook";
+
+  function buildWorkerPatchSource() {
+    return `(function () {
+      var WATCH_URL_RE = ${WATCH_URL_RE.toString()};
+      var EXCLUDE_URL_RE = ${EXCLUDE_URL_RE.toString()};
+      var MANIFEST_URL_RE = ${MANIFEST_URL_RE.toString()};
+      var MAX_BODY_CHARS = ${MAX_BODY_CHARS};
+      var channel;
+      try { channel = new BroadcastChannel(${JSON.stringify(WORKER_HOOK_CHANNEL)}); } catch (e) { channel = null; }
+
+      function post(entry) {
+        if (!channel) return;
+        try { channel.postMessage(entry); } catch (e) {}
+      }
+
+      function isWatched(url) {
+        return (WATCH_URL_RE.test(url) || MANIFEST_URL_RE.test(url)) && !EXCLUDE_URL_RE.test(url);
+      }
+
+      if (self.fetch) {
+        var origFetch = self.fetch;
+        self.fetch = function (input, init) {
+          var url = typeof input === "string" ? input : (input && input.url) || "";
+          var method = ((init && init.method) || (input && input.method) || "GET").toUpperCase();
+          var watched = isWatched(url);
+          return origFetch.call(this, input, init).then(function (response) {
+            if (watched) {
+              response.clone().text().then(function (body) {
+                post({ via: "worker-fetch", method: method, url: url, status: response.status, body: body.slice(0, MAX_BODY_CHARS) });
+              }).catch(function () {});
+            }
+            return response;
+          });
+        };
+      }
+
+      if (self.XMLHttpRequest) {
+        var OrigXHR = self.XMLHttpRequest;
+        var origOpen = OrigXHR.prototype.open;
+        var origSend = OrigXHR.prototype.send;
+        OrigXHR.prototype.open = function (method, url) {
+          this.__hookUrl = url;
+          this.__hookMethod = (method || "GET").toUpperCase();
+          return origOpen.apply(this, arguments);
+        };
+        OrigXHR.prototype.send = function (body) {
+          var self_ = this;
+          if (this.__hookUrl && isWatched(this.__hookUrl)) {
+            this.addEventListener("loadend", function () {
+              var isTextAccessible = self_.responseType === "" || self_.responseType === "text";
+              var respBody = isTextAccessible ? (self_.responseText || "") : "(non-text response)";
+              post({ via: "worker-xhr", method: self_.__hookMethod, url: self_.__hookUrl, status: self_.status, body: respBody.slice(0, MAX_BODY_CHARS) });
+            });
+          }
+          return origSend.apply(this, arguments);
+        };
+      }
+    })();
+    `;
+  }
+
+  // Forward whatever the worker reports into the same post() the rest of
+  // this file uses, so content.js's existing handling (manifest parsing,
+  // etc.) applies identically regardless of which thread captured it.
+  try {
+    const workerChannel = new BroadcastChannel(WORKER_HOOK_CHANNEL);
+    workerChannel.addEventListener("message", (event) => {
+      post(event.data);
+    });
+  } catch (e) {
+    // BroadcastChannel unavailable — worker capture just won't report back
+  }
+
+  const OrigWorker = window.Worker;
+  if (OrigWorker) {
+    window.Worker = function (scriptUrl, options) {
+      // Module workers can't have plain code prepended — import/export
+      // declarations must be the first statements, so this would be a
+      // syntax error. Pass those through unmodified rather than risk
+      // breaking the page.
+      if (options && options.type === "module") {
+        return new OrigWorker(scriptUrl, options);
+      }
+      try {
+        const resolvedUrl = resolveUrl(scriptUrl);
+        const xhr = new XMLHttpRequest();
+        xhr.open("GET", resolvedUrl, false); // synchronous — only way to stay inside this constructor
+        xhr.send(null);
+        if (xhr.status < 200 || xhr.status >= 300) throw new Error(`worker script fetch failed: ${xhr.status}`);
+        const combinedSource = buildWorkerPatchSource() + "\n" + xhr.responseText;
+        const blob = new Blob([combinedSource], { type: "application/javascript" });
+        const blobUrl = URL.createObjectURL(blob);
+        return new OrigWorker(blobUrl, options);
+      } catch (e) {
+        console.log(`[disney-watch] [worker-hook] failed to wrap worker, using it unmodified: ${e && e.message}`);
+        return new OrigWorker(scriptUrl, options);
+      }
+    };
+    window.Worker.prototype = OrigWorker.prototype;
+  }
 
   // We don't yet know if Disney+ embeds state the way Hulu's Next.js app
   // does (a <script id="__NEXT_DATA__">), uses a global like

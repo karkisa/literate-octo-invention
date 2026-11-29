@@ -83,25 +83,14 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
   chrome.tabs.update(sender.tab.id, { muted: msg.muted }).catch(() => {});
 });
 
-// Saves each capture (embedded state, API response bodies) as its own
-// file the instant it's seen — one file per call, so they can be opened
-// or diffed individually instead of digging through the combined dump.
-chrome.runtime.onMessage.addListener(async (msg) => {
+// Was saving each capture (embedded state, API response bodies) as its own
+// downloaded file the instant it's seen — during normal viewing this fired
+// repeatedly (every asset swap in an ad pod makes a new manifest/playback
+// response), flooding Downloads. Disabled: content.js's autoSave() calls
+// are now a no-op here. The combined player-log (still captured normally,
+// dumped via Ctrl+Shift+K) is unaffected.
+chrome.runtime.onMessage.addListener((msg) => {
   if (msg?.type !== "auto-save") return;
-
-  let content = msg.content;
-  try {
-    content = JSON.stringify(JSON.parse(content), null, 2);
-  } catch (e) {
-    // not JSON (or not parseable) — save as-is
-  }
-
-  const stamp = msg.t.replace(/[:.]/g, "-");
-  await chrome.downloads.download({
-    url: `data:application/json,${encodeURIComponent(content)}`,
-    filename: `disney-ad-skip-logs/captures/${msg.category}/${stamp}.json`,
-    saveAs: false,
-  });
 });
 
 chrome.commands.onCommand.addListener(async (command) => {
