@@ -306,16 +306,6 @@
       return;
     }
 
-    if (data.via === "player-probe") {
-      log(`[player-probe] ${JSON.stringify(data.report)}`);
-      return;
-    }
-
-    if (data.via === "seek-test") {
-      log(`[seek-test] ${JSON.stringify(data.report)}`);
-      return;
-    }
-
     // Deliberately NOT auto-saving every one of these as its own file —
     // Disney+'s API has dozens of distinct endpoint shapes (dust,
     // vevent-midpoint, explore-v1.21, ...), and auto-saving each one
@@ -421,8 +411,6 @@
     }
   }
   let loggedOverlayHtmlThisAd = false;
-  let probedPlayerThisAd = false;
-  let seekTestRequested = false;
 
   // Confirmed with continuous tracking (not one-shot samples): the
   // countdown decrements in lockstep with actual elapsed VIDEO playback
@@ -863,24 +851,6 @@
       if (info.max !== null) lastKnownMax = info.max;
     }
 
-    // One-shot test of the real mediaPlayerApi.seek() path the player
-    // probe found — only during confirmed NORMAL playback (never near an
-    // ad: a wrong-unit misfire there could make things worse instead of
-    // just being a visible +10s blip in normal content), and only once
-    // currentTime is comfortably past 0 so a seek forward can't underflow.
-    if (!seekTestRequested && !nowActive && deepQuerySelectorAll(AD_MARKER_SELECTOR).length === 0) {
-      const v = getRealVideo();
-      if (v && v.currentTime > 15) {
-        seekTestRequested = true;
-        log(`[seek-test] requesting a one-shot +10s seek test via mediaPlayerApi at currentTime=${v.currentTime.toFixed(2)}`);
-        try {
-          window.postMessage({ source: "disney-ad-skip-seek-test-request" }, "*");
-        } catch (e) {
-          // extension context invalidated mid-page
-        }
-      }
-    }
-
     // The marker (.progress-bar__ad-marker-container) consistently appears
     // before .progress-bar__ad-playing does — measured across many ad
     // breaks, the lead time ranges from ~1s to 30+s. Reacting only to
@@ -916,7 +886,6 @@
     if (nowActive && !adActive) {
       adActive = true;
       loggedOverlayHtmlThisAd = false;
-      probedPlayerThisAd = false;
       log("[ad-skip] ad started — muting tab");
       // Mute for the whole ad, not just as a stopgap when seeking gets
       // stuck — the rate-boost+seek approach always plays SOME compressed
@@ -975,20 +944,6 @@
       if (overlay) {
         loggedOverlayHtmlThisAd = true;
         log(`[ad-skip] overlay markup (for finding a real skip control next time): ${overlay.outerHTML.slice(0, 1500)}`);
-      }
-    }
-
-    // Proactive timeline clicks are confirmed dead (click-verify: slider
-    // never moved, every attempt). Ask page-hook.js (MAIN world, same
-    // context as the page's own code) to look for a real internal seek
-    // path instead — once per ad break, not every tick, since it walks
-    // DOM/React internals and there's no reason to repeat that 4x/sec.
-    if (!probedPlayerThisAd) {
-      probedPlayerThisAd = true;
-      try {
-        window.postMessage({ source: "disney-ad-skip-probe-request" }, "*");
-      } catch (e) {
-        // extension context invalidated mid-page
       }
     }
 
