@@ -1,0 +1,42 @@
+{
+  "manifest_version": 3,
+  "name": "Disney+ Ad Observe (exploration)",
+  "version": "0.1.0",
+  "description": "Observation-only: logs network requests, response bodies, and player DOM state on disneyplus.com so real ad markers can be identified before any auto-skip logic is built.",
+  "permissions": ["storage", "webRequest", "downloads", "tabs"],
+  "host_permissions": ["<all_urls>"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "commands": {
+    "dump-ad-log": {
+      "suggested_key": { "default": "Ctrl+Shift+K" },
+      "description": "Dump captured network + player log to Downloads"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": ["*://*.disneyplus.com/*"],
+      "js": ["page-hook.js"],
+      "world": "MAIN",
+      "run_at": "document_start"
+    },
+    {
+      "matches": ["*://*.disneyplus.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
