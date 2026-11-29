@@ -352,6 +352,28 @@
     return true;
   }
 
+  // Seeking only works once something is buffered — on a multi-ad pod, each
+  // ad gets a brand-new <video> node, and there's always a gap right after
+  // it's created where nothing is buffered yet, so a sliver of it plays
+  // untouched (confirmed in the 08:36:25 capture). playbackRate doesn't
+  // have that problem: it applies the instant the node exists, whether or
+  // not anything is buffered, so it eliminates the gap instead of just
+  // shrinking it. A real video (has a src) gets cranked to the browser's
+  // max rate for the entire time an ad is active; reset back to 1 the
+  // moment it ends, in case it's somehow still the node playing content.
+  const AD_PLAYBACK_RATE = 16;
+
+  function setRateOnRealVideos(rate) {
+    findAllVideosDeep().forEach((v) => {
+      if (!v.currentSrc) return;
+      try {
+        if (v.playbackRate !== rate) v.playbackRate = rate;
+      } catch (e) {
+        // some browsers/players reject out-of-range rates — ignore
+      }
+    });
+  }
+
   function checkAdSkip() {
     const nowActive = isAdPlayingNow();
 
@@ -361,6 +383,7 @@
       log("[ad-skip] ad started");
     } else if (!nowActive && adActive) {
       adActive = false;
+      setRateOnRealVideos(1);
       if (mutedByUs) {
         log("[ad-skip] ad ended — unmuting tab");
         setTabMuted(false);
@@ -369,6 +392,11 @@
     }
 
     if (!adActive) return;
+
+    // Every tick, not just on the start transition — a new pod member's
+    // <video> node needs this applied the moment it appears, which can be
+    // well after "ad started" already fired for the pod as a whole.
+    setRateOnRealVideos(AD_PLAYBACK_RATE);
 
     if (!loggedOverlayHtmlThisAd) {
       const overlay = deepQuerySelectorAll(AD_OVERLAY_SELECTOR)[0];
