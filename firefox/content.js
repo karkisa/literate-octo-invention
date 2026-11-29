@@ -418,6 +418,7 @@
     log(
       `[ad-countdown] precise click using live pod-remaining time: ${now.toFixed(1)}s -> ${target.toFixed(1)}s (of ${max}s, remaining=${remaining}s), clicked=${ok}`
     );
+    if (ok) verifyClickLanded("countdown precise click", target);
   }
 
   // Confirmed a real failure: a video reset to a fresh blob src and played
@@ -653,6 +654,23 @@
     return true;
   }
 
+  // We've never actually confirmed the click lands once an ad is already
+  // playing (as opposed to during the marker's lead-in, before the ad
+  // overlay appears) — only that dispatchEvent didn't throw. Read the
+  // slider back shortly after to tell the two apart: if aria-valuenow is
+  // still near where we started, the player ignored the click (plausibly
+  // disabling scrubbing during an active ad break, same as most ad-funded
+  // players do) rather than our math being wrong.
+  const CLICK_VERIFY_DELAY_MS = 500;
+
+  function verifyClickLanded(label, expectedTarget) {
+    setTimeout(() => {
+      const info = getTimelineSliderInfo();
+      const sliderNow = info && info.now !== null ? info.now.toFixed(1) : "NaN/unavailable";
+      log(`[click-verify] ${label}: expected ~${expectedTarget.toFixed(1)}s, slider now reads ${sliderNow}`);
+    }, CLICK_VERIFY_DELAY_MS);
+  }
+
   // Confirmed working: not starting from a literal 0.0 helps the player
   // skip the pre-roll ad. A fixed 2px offset is a rough stand-in for a
   // small time offset — on an ~870px bar spanning an 8725s movie that's
@@ -723,6 +741,7 @@
     log(
       `[proactive-skip] attempt ${proactiveAttempt + 1}, clicking timeline ahead of the ad: ${now.toFixed(1)}s -> ${target.toFixed(1)}s (of ${max}s), clicked=${ok}`
     );
+    if (ok) verifyClickLanded(`proactive attempt ${proactiveAttempt + 1}`, target);
     proactiveAttempt += 1;
     return ok;
   }
