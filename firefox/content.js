@@ -761,12 +761,23 @@
     const markerNowActive = deepQuerySelectorAll(AD_MARKER_SELECTOR).length > 0;
     if (markerNowActive && !adMarkerActive) {
       adMarkerActive = true;
-      adStartSnapshot = lastKnownMax !== null ? { now: lastKnownNow !== null ? lastKnownNow : 0, max: lastKnownMax } : null;
-      proactiveAttempt = 0;
-      adCountdownClickDone = false;
-      lastProactiveAttemptAt = Date.now();
-      log("[ad-skip] ad marker appeared — clicking ahead before it plays");
-      tryProactiveSkipPastAd();
+      // Confirmed in logs: a multi-asset pod makes the marker disappear and
+      // reappear for EACH new asset (four "ad marker appeared" lines 6-7s
+      // apart for one pod), and this block used to re-snapshot and reset
+      // the escalation ladder + countdown-click flag every single time —
+      // firing a fresh blind +60s click (and a fresh precise countdown
+      // click) per asset, each one competing with whatever the previous
+      // one had already landed on. That's the visible multi-jump
+      // choppiness. Only arm a NEW snapshot/ladder when there isn't one in
+      // flight already — one pod gets one snapshot and one escalation run.
+      if (!adStartSnapshot) {
+        adStartSnapshot = lastKnownMax !== null ? { now: lastKnownNow !== null ? lastKnownNow : 0, max: lastKnownMax } : null;
+        proactiveAttempt = 0;
+        adCountdownClickDone = false;
+        lastProactiveAttemptAt = Date.now();
+        log("[ad-skip] ad marker appeared — clicking ahead before it plays");
+        tryProactiveSkipPastAd();
+      }
     } else if (!markerNowActive) {
       adMarkerActive = false;
     }
@@ -795,13 +806,15 @@
         setTabMuted(false);
         mutedByUs = false;
       }
-    } else if ((markerNowActive || nowActive) && adStartSnapshot && proactiveAttempt < PROACTIVE_SKIP_STEPS_S.length) {
+    } else if ((markerNowActive || nowActive) && adStartSnapshot && proactiveAttempt < PROACTIVE_SKIP_STEPS_S.length && !adCountdownClickDone) {
       // Still in the same ad break (or its marker is still up, waiting to
       // start) — the last click didn't clear it. Retry with a bigger jump
       // from the ORIGINAL snapshotted position, not from wherever we ended
       // up. Checking markerNowActive too (not just nowActive/adActive)
       // means we keep escalating during the marker's lead time instead of
-      // sitting idle until the ad actually starts.
+      // sitting idle until the ad actually starts. Stop once the precise
+      // countdown-based click has fired — a blind ladder click afterward
+      // would just override a good landing spot with a worse guess.
       if (Date.now() - lastProactiveAttemptAt >= PROACTIVE_RETRY_MS) {
         lastProactiveAttemptAt = Date.now();
         tryProactiveSkipPastAd();
