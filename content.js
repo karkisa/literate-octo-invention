@@ -177,8 +177,9 @@
   let loggedShadowHosts = false;
 
   function runDiagnosticInner() {
-    checkAdSkip();
-
+    // checkAdSkip() also runs on its own faster interval (below) — it needs
+    // to poll more often than the 1000ms diagnostic tick to chase the
+    // buffered edge in small steps instead of one big, stall-prone jump.
     if (!loggedShadowHosts) {
       loggedShadowHosts = true;
       log(`shadow-root hosts found (open, searchable): [${scanShadowHosts().join(", ")}]`);
@@ -320,9 +321,18 @@
     return true;
   }
 
-  const SEEK_MARGIN_S = 0.3;
+  // A single jump straight to the reported duration/buffered edge jumps into
+  // territory that isn't actually downloaded yet — confirmed: one such seek
+  // stalled the player into a ~96s rebuffer, which ate just as much real
+  // time as watching the ad would have. Always clamp to a safety margin
+  // behind the buffered edge (never trust `duration` alone — it's a live,
+  // growing estimate during an ad, not a fixed endpoint) and re-check often
+  // so we keep hopping forward in small, safely-buffered steps instead of
+  // committing to one big leap and waiting.
+  const BUFFER_SAFETY_MARGIN_S = 2;
+  const MIN_SKIP_GAP_S = 1;
   let lastSeekAttemptAt = 0;
-  const SEEK_RETRY_MS = 500;
+  const SEEK_RETRY_MS = 250;
 
   function trySeekPastAd() {
     const now = Date.now();
@@ -332,16 +342,11 @@
     const v = getSeekableVideo();
     if (!v) return false;
 
-    let target;
-    if (!Number.isNaN(v.duration) && isFinite(v.duration) && v.duration > 0) {
-      target = Math.max(0, v.duration - SEEK_MARGIN_S);
-    } else {
-      const bufferedEnd = getBufferedEnd(v);
-      if (bufferedEnd === null) return false;
-      target = Math.max(0, bufferedEnd - SEEK_MARGIN_S);
-    }
+    const bufferedEnd = getBufferedEnd(v);
+    if (bufferedEnd === null) return false;
+    const target = Math.max(0, bufferedEnd - BUFFER_SAFETY_MARGIN_S);
 
-    if (target <= v.currentTime + 1) return true; // nothing meaningful buffered ahead yet
+    if (target <= v.currentTime + MIN_SKIP_GAP_S) return true; // nothing new buffered yet
     log(`[ad-skip] seeking ${v.currentTime.toFixed(2)} -> ${target.toFixed(2)} (duration=${v.duration})`);
     v.currentTime = target;
     return true;
@@ -415,6 +420,15 @@
   const observer = new MutationObserver(runDiagnostic);
   observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["class"] });
   setInterval(runDiagnostic, DIAGNOSTIC_INTERVAL_MS);
+
+  const AD_SKIP_CHECK_MS = 250;
+  setInterval(() => {
+    try {
+      checkAdSkip();
+    } catch (e) {
+      log(`checkAdSkip threw: ${e && e.message}`);
+    }
+  }, AD_SKIP_CHECK_MS);
 
   log("content script loaded on " + location.href);
 })();
