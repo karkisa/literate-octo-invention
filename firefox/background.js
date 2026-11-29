@@ -1,5 +1,6 @@
 const NETWORK_LOG_KEY = "disneyNetworkLog";
 const PLAYER_LOG_KEY = "disneyPlayerLog";
+const AD_TALLY_KEY = "disneyAdTallySeconds";
 const LOG_CAP = 3000;
 
 // chrome.storage.local get-then-set isn't atomic — learned this the hard
@@ -91,6 +92,46 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
 // dumped via Ctrl+Shift+K) is unaffected.
 chrome.runtime.onMessage.addListener((msg) => {
   if (msg?.type !== "auto-save") return;
+});
+
+// Same get-then-set race as the logs above, same fix: one cached value,
+// every read/write goes through it so two "add" calls close together
+// can't silently clobber each other.
+let adTallySecondsCache = null;
+let adTallyInitPromise = null;
+
+async function getAdTallySeconds() {
+  if (adTallySecondsCache === null) {
+    if (!adTallyInitPromise) {
+      adTallyInitPromise = chrome.storage.local.get(AD_TALLY_KEY).then((r) => r[AD_TALLY_KEY] || 0);
+    }
+    adTallySecondsCache = await adTallyInitPromise;
+  }
+  return adTallySecondsCache;
+}
+
+function formatTallySeconds(totalSeconds) {
+  const m = Math.floor(totalSeconds / 60);
+  const s = Math.floor(totalSeconds % 60);
+  return `${m}m ${s}s`;
+}
+
+// content.js can't call chrome.action itself (not available to content
+// scripts) — this is the one place that can set the toolbar icon's hover
+// tooltip, same idea as the YouTube extension's icon hover text.
+function updateToolbarTitle(seconds) {
+  chrome.action.setTitle({ title: `Disney+ Ad Skip — Ads skipped: ${formatTallySeconds(seconds)}` }).catch(() => {});
+}
+
+getAdTallySeconds().then(updateToolbarTitle);
+
+chrome.runtime.onMessage.addListener((msg) => {
+  if (msg?.type !== "add-ad-tally-seconds") return;
+  getAdTallySeconds().then((current) => {
+    adTallySecondsCache = current + msg.seconds;
+    chrome.storage.local.set({ [AD_TALLY_KEY]: adTallySecondsCache });
+    updateToolbarTitle(adTallySecondsCache);
+  });
 });
 
 chrome.commands.onCommand.addListener(async (command) => {

@@ -306,6 +306,16 @@
       return;
     }
 
+    if (data.via === "player-probe") {
+      log(`[player-probe] ${JSON.stringify(data.report)}`);
+      return;
+    }
+
+    if (data.via === "seek-test") {
+      log(`[seek-test] ${JSON.stringify(data.report)}`);
+      return;
+    }
+
     // Deliberately NOT auto-saving every one of these as its own file —
     // Disney+'s API has dozens of distinct endpoint shapes (dust,
     // vevent-midpoint, explore-v1.21, ...), and auto-saving each one
@@ -347,6 +357,7 @@
         // it would send a later seek to a wildly wrong position.
         if (parsedDuration <= AD_MANIFEST_MAX_DURATION_S) {
           lastAdManifestDuration = { duration: parsedDuration, at: Date.now() };
+          prefetchTailSegments(body, url);
         }
       }
     }
@@ -381,7 +392,37 @@
   let adActive = false;
   let adMarkerActive = false;
   let mutedByUs = false;
+
+  // --- Ad-seconds-skipped tally ------------------------------------------
+  // No on-page element — surfaced only via the toolbar icon's hover
+  // tooltip (background.js is the one that can call chrome.action, not a
+  // content script). This just detects "a new ad asset's duration became
+  // known" and reports the delta; background.js owns the running total
+  // and persistence (chrome.storage.local, same pattern as the logs).
+  //
+  // Counts each DISTINCT ad asset's own length exactly once, using
+  // whichever duration figure trySeekPastAd already trusts for that
+  // asset. Keyed off currentSrc (a fresh blob: URL per asset) rather than
+  // the <video> element itself — a multi-asset pod can reuse the SAME
+  // <video> node across assets (just reassigning currentSrc each time),
+  // and keying off the element undercounted badly: only the first asset
+  // on a given node ever got counted, every later one on that same node
+  // was silently skipped.
+  const countedAdSrcs = new Set();
+
+  function maybeCountAdDuration(v, durationSeconds) {
+    if (!v || !v.currentSrc || countedAdSrcs.has(v.currentSrc)) return;
+    if (!isFinite(durationSeconds) || durationSeconds <= 0) return; // not known yet — retry next tick
+    countedAdSrcs.add(v.currentSrc);
+    try {
+      chrome.runtime.sendMessage({ type: "add-ad-tally-seconds", seconds: durationSeconds }).catch(() => {});
+    } catch (e) {
+      // extension context invalidated mid-page
+    }
+  }
   let loggedOverlayHtmlThisAd = false;
+  let probedPlayerThisAd = false;
+  let seekTestRequested = false;
 
   // Confirmed with continuous tracking (not one-shot samples): the
   // countdown decrements in lockstep with actual elapsed VIDEO playback
@@ -496,6 +537,45 @@
     return matches.reduce((sum, m) => sum + parseFloat(m[1]), 0);
   }
 
+  // We know an ad asset's exact end position the instant its manifest
+  // arrives, but seeking there is only safe once the browser has actually
+  // downloaded that segment — seeking past the buffered edge stalls
+  // (confirmed: one such seek caused a ~96s rebuffer). That download is
+  // the real source of the visible "fast-forward flash": we react
+  // instantly, but the data isn't there yet. Fetching the last couple of
+  // segments ourselves, the moment the manifest is captured (well before
+  // the player's own loader would normally reach them), warms the
+  // browser's ordinary HTTP cache so the player's later request for the
+  // same URL is served from cache instead of the network.
+  const PREFETCH_TAIL_SEGMENT_COUNT = 2;
+  const prefetchedSegmentUrls = new Set();
+
+  function extractSegmentUris(body) {
+    return body
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line && !line.startsWith("#"));
+  }
+
+  function prefetchTailSegments(body, manifestUrl) {
+    const uris = extractSegmentUris(body);
+    if (uris.length === 0) return;
+    uris.slice(-PREFETCH_TAIL_SEGMENT_COUNT).forEach((uri) => {
+      let resolved;
+      try {
+        resolved = new URL(uri, manifestUrl).href;
+      } catch (e) {
+        return;
+      }
+      if (prefetchedSegmentUrls.has(resolved)) return;
+      prefetchedSegmentUrls.add(resolved);
+      fetch(resolved)
+        .then((r) => r.blob())
+        .then(() => log(`[prefetch] warmed tail segment: ${resolved.slice(0, 140)}`))
+        .catch((e) => log(`[prefetch] failed to warm ${resolved.slice(0, 140)}: ${e && e.message}`));
+    });
+  }
+
   // The main show's own manifest (8724.72s for this episode) gets parsed
   // repeatedly too, interleaved with real ad manifests (7-60s range) — if
   // that huge value ever landed in the cache right before an ad started,
@@ -580,6 +660,12 @@
       target = Math.max(0, bufferedEnd - BUFFER_SAFETY_MARGIN_S);
       source = "buffered";
     }
+
+    // Tally this asset's length once we actually know it — reuse whichever
+    // duration figure we already trust for THIS seek (the manifest's when
+    // that's what we're acting on, v.duration otherwise) rather than taking
+    // a second, possibly-inconsistent reading.
+    maybeCountAdDuration(v, source === "manifest" ? lastAdManifestDuration.duration : v.duration);
 
     if (target <= v.currentTime + MIN_SKIP_GAP_S) return true; // nothing new to seek to yet
     log(`[ad-skip] seeking via ${source} ${v.currentTime.toFixed(2)} -> ${target.toFixed(2)} (duration=${v.duration})`);
@@ -777,6 +863,24 @@
       if (info.max !== null) lastKnownMax = info.max;
     }
 
+    // One-shot test of the real mediaPlayerApi.seek() path the player
+    // probe found — only during confirmed NORMAL playback (never near an
+    // ad: a wrong-unit misfire there could make things worse instead of
+    // just being a visible +10s blip in normal content), and only once
+    // currentTime is comfortably past 0 so a seek forward can't underflow.
+    if (!seekTestRequested && !nowActive && deepQuerySelectorAll(AD_MARKER_SELECTOR).length === 0) {
+      const v = getRealVideo();
+      if (v && v.currentTime > 15) {
+        seekTestRequested = true;
+        log(`[seek-test] requesting a one-shot +10s seek test via mediaPlayerApi at currentTime=${v.currentTime.toFixed(2)}`);
+        try {
+          window.postMessage({ source: "disney-ad-skip-seek-test-request" }, "*");
+        } catch (e) {
+          // extension context invalidated mid-page
+        }
+      }
+    }
+
     // The marker (.progress-bar__ad-marker-container) consistently appears
     // before .progress-bar__ad-playing does — measured across many ad
     // breaks, the lead time ranges from ~1s to 30+s. Reacting only to
@@ -812,7 +916,16 @@
     if (nowActive && !adActive) {
       adActive = true;
       loggedOverlayHtmlThisAd = false;
-      log("[ad-skip] ad started");
+      probedPlayerThisAd = false;
+      log("[ad-skip] ad started — muting tab");
+      // Mute for the whole ad, not just as a stopgap when seeking gets
+      // stuck — the rate-boost+seek approach always plays SOME compressed
+      // frames (there's no version of "fast-forward then seek" that's a
+      // silent hard cut), so the audio shouldn't play at 16x either.
+      if (!mutedByUs) {
+        setTabMuted(true);
+        mutedByUs = true;
+      }
       // Only snapshot fresh here if the marker trigger above didn't already
       // do it for this same break — avoids resetting proactiveAttempt back
       // to 0 and losing an escalation already in progress.
@@ -865,20 +978,27 @@
       }
     }
 
+    // Proactive timeline clicks are confirmed dead (click-verify: slider
+    // never moved, every attempt). Ask page-hook.js (MAIN world, same
+    // context as the page's own code) to look for a real internal seek
+    // path instead — once per ad break, not every tick, since it walks
+    // DOM/React internals and there's no reason to repeat that 4x/sec.
+    if (!probedPlayerThisAd) {
+      probedPlayerThisAd = true;
+      try {
+        window.postMessage({ source: "disney-ad-skip-probe-request" }, "*");
+      } catch (e) {
+        // extension context invalidated mid-page
+      }
+    }
+
     if (tryClickSkipControl()) return;
 
     // Real skip: seek the actual playing video past the ad, same mechanism
-    // as the YouTube extension. Only falls back to muting when no seekable
-    // video exists yet (so the ad isn't silently left running unskipped).
-    const seeked = trySeekPastAd();
-    if (!seeked && !mutedByUs) {
-      log("[ad-skip] no seekable video yet — muting tab as a stopgap");
-      setTabMuted(true);
-      mutedByUs = true;
-    } else if (seeked && mutedByUs) {
-      setTabMuted(false);
-      mutedByUs = false;
-    }
+    // as the YouTube extension. Muting is now handled for the whole ad at
+    // the start/end transition above, not toggled per seek attempt here —
+    // we want it muted throughout the ad, not just while a seek is stuck.
+    trySeekPastAd();
   }
 
   function autoSave(category, content, url) {
